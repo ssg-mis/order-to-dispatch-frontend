@@ -132,6 +132,14 @@ export interface PendingSaudaExportOptions {
   emptyDepots?: string[]
   /** Report "upto" date, YYYY-MM-DD. Default: yesterday */
   uptoDate?: string
+  /** Optional "from" DO date, YYYY-MM-DD. Shown in the title when set */
+  fromDate?: string
+}
+
+// "2026-12-01" → "01-12-2026" (blank when not a date)
+const fmtIsoDay = (s?: string) => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s || "")
+  return m ? `${m[3]}-${m[2]}-${m[1]}` : ""
 }
 
 export function buildPendingSaudaRows(report: PendingSaudaReport, opts: PendingSaudaExportOptions = {}) {
@@ -227,9 +235,10 @@ export function buildPendingSaudaRows(report: PendingSaudaReport, opts: PendingS
   ])
   rowTypes.push("grand")
 
-  const subtitle = `CP Pending Sauda Report upto ${uptoStr}` + (opts.depotName ? ` (Depo : ${opts.depotName})` : "")
-  // File name base, e.g. CP_Pending_Sauda_upto_23-12-2026_Banari
-  const fileBase = `CP_Pending_Sauda_upto_${uptoStr}` + (opts.depotName ? `_${opts.depotName.replace(/[^A-Za-z0-9]+/g, "_")}` : "")
+  const fromStr = fmtIsoDay(opts.fromDate)
+  const subtitle = `CP Pending Sauda Report ${fromStr ? `from ${fromStr} ` : ""}upto ${uptoStr}` + (opts.depotName ? ` (Depo : ${opts.depotName})` : "")
+  // File name base, e.g. CP_Pending_Sauda_from_01-12-2026_upto_23-12-2026_Banari
+  const fileBase = `CP_Pending_Sauda_${fromStr ? `from_${fromStr}_` : ""}upto_${uptoStr}` + (opts.depotName ? `_${opts.depotName.replace(/[^A-Za-z0-9]+/g, "_")}` : "")
 
   return { body, rowTypes, subtitle, uptoStr, fileBase }
 }
@@ -249,10 +258,10 @@ export function generatePendingSaudaPdf(
   report: PendingSaudaReport,
   depotName?: string,
   emptyDepots: string[] = [],
-  extra: { uptoDate?: string; mode?: "preview" | "download" } = {},
+  extra: { uptoDate?: string; fromDate?: string; mode?: "preview" | "download" } = {},
 ) {
   const doc = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" })
-  const { body, rowTypes, subtitle, fileBase } = buildPendingSaudaRows(report, { depotName, emptyDepots, uptoDate: extra.uptoDate })
+  const { body, rowTypes, subtitle, fileBase } = buildPendingSaudaRows(report, { depotName, emptyDepots, uptoDate: extra.uptoDate, fromDate: extra.fromDate })
 
   // Head: company title + report subtitle + column headers (repeats per page)
   const head = [

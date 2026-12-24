@@ -174,9 +174,9 @@ export function generatePendingSaudaExcel(
   report: PendingSaudaReport,
   depotName?: string,
   emptyDepots: string[] = [],
-  extra: { uptoDate?: string } = {},
+  extra: { uptoDate?: string; fromDate?: string } = {},
 ) {
-  const { body, rowTypes, subtitle, fileBase } = buildPendingSaudaRows(report, { depotName, emptyDepots, uptoDate: extra.uptoDate })
+  const { body, rowTypes, subtitle, fileBase } = buildPendingSaudaRows(report, { depotName, emptyDepots, uptoDate: extra.uptoDate, fromDate: extra.fromDate })
   const styles = makeStyles()
   const rowsXml: string[] = []
   const merges: string[] = []

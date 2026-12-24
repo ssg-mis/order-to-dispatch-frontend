@@ -28,6 +28,8 @@ export function PendingSaudaModal({ open, onOpenChange }: { open: boolean; onOpe
   const [depot, setDepot] = useState(ALL)
   // Report "upto" date — defaults to yesterday, same as before
   const [uptoDate, setUptoDate] = useState(isoDay(-1))
+  // Optional "from" DO date — blank means from the beginning (same as before)
+  const [fromDate, setFromDate] = useState("")
   const [optionsLoading, setOptionsLoading] = useState(false)
   const [loading, setLoading] = useState<ExportKind | null>(null)
 
@@ -37,6 +39,7 @@ export function PendingSaudaModal({ open, onOpenChange }: { open: boolean; onOpe
     if (!open) return
     setDepot(ALL)
     setUptoDate(isoDay(-1))
+    setFromDate("")
     setOptionsLoading(true)
     Promise.allSettled([depotApi.getAll({ all: "true" }), reportsApi.getPendingSauda()])
       .then(([masterRes, pendingRes]) => {
@@ -67,17 +70,23 @@ export function PendingSaudaModal({ open, onOpenChange }: { open: boolean; onOpe
       .finally(() => setOptionsLoading(false))
   }, [open])
 
-  const dateValid = /^\d{4}-\d{2}-\d{2}$/.test(uptoDate) && uptoDate <= isoDay(0)
+  const toValid = /^\d{4}-\d{2}-\d{2}$/.test(uptoDate) && uptoDate <= isoDay(0)
+  const fromValid = !fromDate || (/^\d{4}-\d{2}-\d{2}$/.test(fromDate) && fromDate <= uptoDate)
+  const dateValid = toValid && fromValid
+  const dateError = !toValid
+    ? "To Date cannot be empty or after today."
+    : !fromValid ? "From Date cannot be after To Date." : ""
 
   const generate = async (kind: ExportKind) => {
     if (!dateValid) {
-      toast({ title: "Select a valid date", description: "The report date cannot be after today.", variant: "destructive" })
+      toast({ title: "Select valid dates", description: dateError, variant: "destructive" })
       return
     }
     setLoading(kind)
     try {
       const depoName = depot === ALL ? "" : depot
       const params: Record<string, string> = { upto_date: uptoDate }
+      if (fromDate) params.from_date = fromDate
       if (depoName) params.depo_name = depoName
       const res = await reportsApi.getPendingSauda(params)
       if (!res.success || !res.data) throw new Error(res.message || "Failed to fetch report")
@@ -94,9 +103,9 @@ export function PendingSaudaModal({ open, onOpenChange }: { open: boolean; onOpe
       }
       // An empty report still produces a file, marked "NO PENDING SAUDA"
       if (kind === "excel") {
-        generatePendingSaudaExcel(report, depoName || undefined, emptyDepots, { uptoDate })
+        generatePendingSaudaExcel(report, depoName || undefined, emptyDepots, { uptoDate, fromDate })
       } else {
-        generatePendingSaudaPdf(report, depoName || undefined, emptyDepots, { uptoDate, mode: kind === "pdf" ? "download" : "preview" })
+        generatePendingSaudaPdf(report, depoName || undefined, emptyDepots, { uptoDate, fromDate, mode: kind === "pdf" ? "download" : "preview" })
       }
       onOpenChange(false)
     } catch (e: any) {
@@ -124,17 +133,32 @@ export function PendingSaudaModal({ open, onOpenChange }: { open: boolean; onOpe
           <p className="text-xs text-slate-500">
             Choose the date and depot to export. "All Depots" lists every depot, split depot-wise under each month.
           </p>
-          <div>
-            <label className="text-[10px] font-bold uppercase tracking-widest text-slate-400 block mb-1">Report Upto Date</label>
-            <Input
-              type="date"
-              value={uptoDate}
-              max={isoDay(0)}
-              onChange={(e) => setUptoDate(e.target.value)}
-              className="h-10 text-sm rounded-xl border-slate-200 bg-slate-50"
-            />
-            <p className="mt-1 text-[11px] text-slate-400">Shows sauda that were pending at the end of this date.</p>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="text-[10px] font-bold uppercase tracking-widest text-slate-400 block mb-1">From Date</label>
+              <Input
+                type="date"
+                value={fromDate}
+                max={uptoDate || isoDay(0)}
+                onChange={(e) => setFromDate(e.target.value)}
+                className="h-10 text-sm rounded-xl border-slate-200 bg-slate-50"
+              />
+            </div>
+            <div>
+              <label className="text-[10px] font-bold uppercase tracking-widest text-slate-400 block mb-1">To Date</label>
+              <Input
+                type="date"
+                value={uptoDate}
+                min={fromDate || undefined}
+                max={isoDay(0)}
+                onChange={(e) => setUptoDate(e.target.value)}
+                className="h-10 text-sm rounded-xl border-slate-200 bg-slate-50"
+              />
+            </div>
           </div>
+          <p className={`-mt-1 text-[11px] ${dateError ? "text-red-500" : "text-slate-400"}`}>
+            {dateError || "DO Date between From and To, still pending at the end of To Date. Leave From blank for all older sauda."}
+          </p>
           <div>
             <label className="text-[10px] font-bold uppercase tracking-widest text-slate-400 block mb-1">Depo Name</label>
             <Select value={depot} onValueChange={setDepot} disabled={optionsLoading}>
