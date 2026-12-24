@@ -3,26 +3,40 @@
 import { useEffect, useState } from "react"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { Download, FileText, Loader2 } from "lucide-react"
+import { Eye, FileDown, FileSpreadsheet, FileText, Loader2 } from "lucide-react"
 import { depotApi, reportsApi } from "@/lib/api-service"
 import { generatePendingSaudaPdf, type PendingSaudaReport } from "@/lib/pending-sauda-pdf"
+import { generatePendingSaudaExcel } from "@/lib/pending-sauda-excel"
 import { useToast } from "@/hooks/use-toast"
 
 const ALL = "__all__"
+
+// Local date as YYYY-MM-DD (offset in days from today)
+const isoDay = (offsetDays = 0) => {
+  const d = new Date()
+  d.setDate(d.getDate() + offsetDays)
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`
+}
+
+type ExportKind = "preview" | "pdf" | "excel"
 
 export function PendingSaudaModal({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
   const { toast } = useToast()
   const [depots, setDepots] = useState<string[]>([])
   const [depot, setDepot] = useState(ALL)
+  // Report "upto" date — defaults to yesterday, same as before
+  const [uptoDate, setUptoDate] = useState(isoDay(-1))
   const [optionsLoading, setOptionsLoading] = useState(false)
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState<ExportKind | null>(null)
 
   // Each time the dialog opens, list the Active Depot Master depots plus any depot that
   // has pending DOs but is missing from the master. Inactive depots are never listed.
   useEffect(() => {
     if (!open) return
     setDepot(ALL)
+    setUptoDate(isoDay(-1))
     setOptionsLoading(true)
     Promise.allSettled([depotApi.getAll({ all: "true" }), reportsApi.getPendingSauda()])
       .then(([masterRes, pendingRes]) => {
@@ -53,11 +67,19 @@ export function PendingSaudaModal({ open, onOpenChange }: { open: boolean; onOpe
       .finally(() => setOptionsLoading(false))
   }, [open])
 
-  const generate = async () => {
-    setLoading(true)
+  const dateValid = /^\d{4}-\d{2}-\d{2}$/.test(uptoDate) && uptoDate <= isoDay(0)
+
+  const generate = async (kind: ExportKind) => {
+    if (!dateValid) {
+      toast({ title: "Select a valid date", description: "The report date cannot be after today.", variant: "destructive" })
+      return
+    }
+    setLoading(kind)
     try {
       const depoName = depot === ALL ? "" : depot
-      const res = await reportsApi.getPendingSauda(depoName ? { depo_name: depoName } : undefined)
+      const params: Record<string, string> = { upto_date: uptoDate }
+      if (depoName) params.depo_name = depoName
+      const res = await reportsApi.getPendingSauda(params)
       if (!res.success || !res.data) throw new Error(res.message || "Failed to fetch report")
       const report = res.data as PendingSaudaReport
       // All Depots: list every Active depot that has no pending sauda, so it shows "NO PENDING SAUDA"
@@ -70,19 +92,25 @@ export function PendingSaudaModal({ open, onOpenChange }: { open: boolean; onOpe
         })
         emptyDepots = depots.filter((d) => !present.has(d.trim().toUpperCase()))
       }
-      // An empty report still produces a PDF, marked "NO PENDING SAUDA"
-      generatePendingSaudaPdf(report, depoName || undefined, emptyDepots)
+      // An empty report still produces a file, marked "NO PENDING SAUDA"
+      if (kind === "excel") {
+        generatePendingSaudaExcel(report, depoName || undefined, emptyDepots, { uptoDate })
+      } else {
+        generatePendingSaudaPdf(report, depoName || undefined, emptyDepots, { uptoDate, mode: kind === "pdf" ? "download" : "preview" })
+      }
       onOpenChange(false)
     } catch (e: any) {
-      toast({ title: "Could not generate PDF", description: e?.message || "An error occurred.", variant: "destructive" })
+      toast({ title: "Could not generate report", description: e?.message || "An error occurred.", variant: "destructive" })
     } finally {
-      setLoading(false)
+      setLoading(null)
     }
   }
 
+  const busy = loading !== null || optionsLoading
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="w-[92vw] max-w-sm p-0 gap-0 flex flex-col overflow-hidden">
+      <DialogContent className="w-[92vw] max-w-md p-0 gap-0 flex flex-col overflow-hidden">
         <DialogHeader className="px-6 py-4 border-b shrink-0" style={{ background: "oklch(0.97 0.012 245)" }}>
           <DialogTitle className="flex items-center gap-2 text-base font-black text-slate-900">
             <div className="flex h-8 w-8 items-center justify-center rounded-xl" style={{ background: "oklch(0.42 0.18 265 / 0.12)" }}>
@@ -94,8 +122,19 @@ export function PendingSaudaModal({ open, onOpenChange }: { open: boolean; onOpe
 
         <div className="px-6 py-5 space-y-3">
           <p className="text-xs text-slate-500">
-            Choose the depot to export. "All Depots" lists every depot, split depot-wise under each month.
+            Choose the date and depot to export. "All Depots" lists every depot, split depot-wise under each month.
           </p>
+          <div>
+            <label className="text-[10px] font-bold uppercase tracking-widest text-slate-400 block mb-1">Report Upto Date</label>
+            <Input
+              type="date"
+              value={uptoDate}
+              max={isoDay(0)}
+              onChange={(e) => setUptoDate(e.target.value)}
+              className="h-10 text-sm rounded-xl border-slate-200 bg-slate-50"
+            />
+            <p className="mt-1 text-[11px] text-slate-400">Shows sauda that were pending at the end of this date.</p>
+          </div>
           <div>
             <label className="text-[10px] font-bold uppercase tracking-widest text-slate-400 block mb-1">Depo Name</label>
             <Select value={depot} onValueChange={setDepot} disabled={optionsLoading}>
@@ -110,11 +149,16 @@ export function PendingSaudaModal({ open, onOpenChange }: { open: boolean; onOpe
           </div>
         </div>
 
-        <div className="px-6 py-4 border-t shrink-0 flex items-center justify-end gap-2 bg-white" style={{ borderColor: "oklch(0.90 0.025 245)" }}>
-          <Button variant="outline" size="sm" className="rounded-xl" onClick={() => onOpenChange(false)} disabled={loading}>Cancel</Button>
-          <Button size="sm" className="rounded-xl gap-1.5 font-bold" style={{ background: "oklch(0.42 0.18 265)" }}
-            onClick={generate} disabled={loading || optionsLoading}>
-            {loading ? <><Loader2 className="h-3.5 w-3.5 animate-spin" /> Generating…</> : <><Download className="h-3.5 w-3.5" /> Generate</>}
+        <div className="px-6 py-4 border-t shrink-0 flex flex-wrap items-center justify-end gap-2 bg-white" style={{ borderColor: "oklch(0.90 0.025 245)" }}>
+          <Button variant="outline" size="sm" className="rounded-xl" onClick={() => onOpenChange(false)} disabled={loading !== null}>Cancel</Button>
+          <Button variant="outline" size="sm" className="rounded-xl gap-1.5 font-bold" onClick={() => generate("preview")} disabled={busy || !dateValid}>
+            {loading === "preview" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Eye className="h-3.5 w-3.5" />} Preview
+          </Button>
+          <Button size="sm" className="rounded-xl gap-1.5 font-bold bg-emerald-600 hover:bg-emerald-700" onClick={() => generate("excel")} disabled={busy || !dateValid}>
+            {loading === "excel" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileSpreadsheet className="h-3.5 w-3.5" />} Excel
+          </Button>
+          <Button size="sm" className="rounded-xl gap-1.5 font-bold" style={{ background: "oklch(0.42 0.18 265)" }} onClick={() => generate("pdf")} disabled={busy || !dateValid}>
+            {loading === "pdf" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileDown className="h-3.5 w-3.5" />} PDF
           </Button>
         </div>
       </DialogContent>

@@ -44,12 +44,15 @@ export interface PendingSaudaReport {
 }
 
 // ── Colors (RGB) — matched to the source workbook ───────────────────────────
-const WHITE: [number, number, number] = [255, 255, 255]
-const YELLOW: [number, number, number] = [255, 255, 0]
-const DEPOT_FILL: [number, number, number] = [255, 242, 204]
+export type RGB = [number, number, number]
+export const WHITE: RGB = [255, 255, 255]
+export const YELLOW: RGB = [255, 255, 0]
+export const DEPOT_FILL: RGB = [255, 242, 204]
+// Grand Total + Weight (last 2 rows) — green, distinct from the yellow month subtotals
+export const GRAND_FILL: RGB = [198, 239, 206]
 
 // Column header fills (more saturated)
-const HEAD_FILL: Record<number, [number, number, number]> = {
+export const HEAD_FILL: Record<number, RGB> = {
   5: [248, 203, 173],  // Rice Oil — peach
   6: [252, 228, 214],  // Rate
   7: [169, 208, 142],  // Soya Oil — green
@@ -59,19 +62,22 @@ const HEAD_FILL: Record<number, [number, number, number]> = {
   11: [142, 170, 219], // Total Bal. — blue
 }
 // Data cell fills (lighter tints)
-const DATA_FILL: Record<number, [number, number, number]> = {
+export const DATA_FILL: Record<number, RGB> = {
   5: [252, 228, 214], 6: [252, 228, 214],   // peach
   7: [226, 239, 218], 8: [226, 239, 218],   // green
   9: [180, 198, 231], 10: [180, 198, 231], 11: [180, 198, 231], // blue
 }
 
 // Column widths (mm) — sum ≈ 285 (A4 landscape, 6mm margins)
-const COL_WIDTHS = [16, 15, 12, 41, 16, 12, 13, 12, 13, 12, 13, 13, 16, 16, 15, 23, 27]
-const HEADERS = [
+export const COL_WIDTHS = [16, 15, 12, 41, 16, 12, 13, 12, 13, 12, 13, 13, 16, 16, 15, 23, 27]
+export const HEADERS = [
   "DO Date", "DO No.", "Sauda No.", "Customer Name", "Broker",
   "Rice Oil", "Rate", "Soya Oil", "Rate", "Palm Oil", "Rate", "Total Bal.",
   "Start Date", "End Date", "Status", "Remark (future period date or W-W)", "Dispatched Qty Detail",
 ]
+export const COMPANY_TITLE = "SHRI SHYAM OIL EXTRACTIONS PVT LTD"
+// Data columns that are left-aligned (Customer, Broker, Remark, Dispatched)
+export const LEFT_COLS = [3, 4, 15, 16]
 
 // ── Formatting helpers ──────────────────────────────────────────────────────
 const pad = (n: number) => String(n).padStart(2, "0")
@@ -88,15 +94,24 @@ const rateOrDash = (n: number) =>
 const dispatchedStr = (arr: number[]) =>
   (arr || []).map((q) => (q % 1 === 0 ? String(q) : String(q))).join("+")
 
-// Expired once the End Date has passed (before today); otherwise Upcoming
-const statusOf = (r: PendingSaudaDORow): string => {
+/** "upto" date: the chosen YYYY-MM-DD, else yesterday (local). Time is 00:00. */
+export const resolveUptoDate = (uptoDate?: string): Date => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(uptoDate || "")
+  if (m) return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]))
+  const d = new Date()
+  d.setHours(0, 0, 0, 0)
+  d.setDate(d.getDate() - 1)
+  return d
+}
+
+// Expired once the End Date is on/before the "upto" date; otherwise Upcoming
+// (with the default upto = yesterday this is the same as "End Date before today")
+const statusOf = (r: PendingSaudaDORow, upto: Date): string => {
   if (!r.end_date) return "Upcoming"
   const end = new Date(r.end_date)
   if (isNaN(end.getTime())) return "Upcoming"
-  const today = new Date()
-  today.setHours(0, 0, 0, 0)
   end.setHours(0, 0, 0, 0)
-  return end < today ? "Expired" : "Upcoming"
+  return end <= upto ? "Expired" : "Upcoming"
 }
 const remarkOf = (r: PendingSaudaDORow): string => {
   const p = (r.delivery_purpose || "").toLowerCase()
@@ -105,20 +120,27 @@ const remarkOf = (r: PendingSaudaDORow): string => {
   return end ? `upto ${end}` : ""
 }
 
-// ── Main entry ──────────────────────────────────────────────────────────────
-// `depotName` = the depot chosen for export; omit/blank for all depots.
-// `emptyDepots` = (All Depots only) depots with no pending sauda, listed before the Grand Total.
-export function generatePendingSaudaPdf(report: PendingSaudaReport, depotName?: string, emptyDepots: string[] = []) {
-  const doc = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" })
+// ── Shared row model (used by both the PDF and the Excel export) ───────────
+export type PendingSaudaCell = string | { content: string; colSpan?: number; styles?: { halign?: "left" | "center" | "right"; fontSize?: number; cellPadding?: number } }
+/** data = DO row · special = yellow band/subtotal · depot = depot band · blank = empty spacer · grand = Grand Total / Weight */
+export type PendingSaudaRowType = "data" | "special" | "depot" | "blank" | "grand"
 
-  // "upto" date is always one day before the download date
-  const upto = new Date()
-  upto.setDate(upto.getDate() - 1)
+export interface PendingSaudaExportOptions {
+  /** Depot chosen for export; omit/blank for all depots */
+  depotName?: string
+  /** (All Depots only) depots with no pending sauda, listed before the Grand Total */
+  emptyDepots?: string[]
+  /** Report "upto" date, YYYY-MM-DD. Default: yesterday */
+  uptoDate?: string
+}
+
+export function buildPendingSaudaRows(report: PendingSaudaReport, opts: PendingSaudaExportOptions = {}) {
+  const upto = resolveUptoDate(opts.uptoDate)
   const uptoStr = `${pad(upto.getDate())}-${pad(upto.getMonth() + 1)}-${upto.getFullYear()}`
+  const emptyDepots = opts.emptyDepots || []
 
-  // Build body rows + a parallel rowTypes array used by didParseCell for fills.
-  const body: any[] = []
-  const rowTypes: string[] = []
+  const body: PendingSaudaCell[][] = []
+  const rowTypes: PendingSaudaRowType[] = []
 
   const pushData = (r: PendingSaudaDORow) => {
     body.push([
@@ -128,7 +150,7 @@ export function generatePendingSaudaPdf(report: PendingSaudaReport, depotName?: 
       qtyOrDash(r.palm.qty), rateOrDash(r.palm.rate),
       qtyOrDash(r.total_bal),
       fmtDate(r.start_date), fmtDate(r.end_date),
-      statusOf(r), remarkOf(r), dispatchedStr(r.dispatched),
+      statusOf(r, upto), remarkOf(r), dispatchedStr(r.dispatched),
     ])
     rowTypes.push("data")
   }
@@ -186,6 +208,10 @@ export function generatePendingSaudaPdf(report: PendingSaudaReport, depotName?: 
     })
   }
 
+  // One blank row just before the Grand Total
+  body.push(Array(17).fill(""))
+  rowTypes.push("blank")
+
   // Grand total (two rows)
   const g = report.grandTotal
   body.push([
@@ -193,18 +219,44 @@ export function generatePendingSaudaPdf(report: PendingSaudaReport, depotName?: 
     qtyOrDash(g.rice), "", qtyOrDash(g.soya), "", qtyOrDash(g.palm), "",
     qtyOrDash(g.total), "", "", "", "", "",
   ])
-  rowTypes.push("special")
+  rowTypes.push("grand")
   body.push([
     { content: "Weight", colSpan: 5, styles: { halign: "right" } },
     qtyOrDash(g.riceKg), "KGS", qtyOrDash(g.soyaKg), "KGS", qtyOrDash(g.palmKg), "KGS",
     qtyOrDash(g.totalKg), "KGS", "", "", "", "",
   ])
-  rowTypes.push("special")
+  rowTypes.push("grand")
+
+  const subtitle = `CP Pending Sauda Report upto ${uptoStr}` + (opts.depotName ? ` (Depo : ${opts.depotName})` : "")
+  // File name base, e.g. CP_Pending_Sauda_upto_23-12-2026_Banari
+  const fileBase = `CP_Pending_Sauda_upto_${uptoStr}` + (opts.depotName ? `_${opts.depotName.replace(/[^A-Za-z0-9]+/g, "_")}` : "")
+
+  return { body, rowTypes, subtitle, uptoStr, fileBase }
+}
+
+/** Fill for a body cell, shared by PDF and Excel (null = no fill / white) */
+export const bodyFillOf = (type: PendingSaudaRowType, ci: number): RGB | null => {
+  if (type === "data") return DATA_FILL[ci] || null
+  if (type === "depot") return DEPOT_FILL
+  if (type === "grand") return GRAND_FILL
+  if (type === "blank") return null
+  return YELLOW
+}
+
+// ── PDF ─────────────────────────────────────────────────────────────────────
+// mode "preview" opens the PDF in a new tab (browser viewer); "download" saves the file.
+export function generatePendingSaudaPdf(
+  report: PendingSaudaReport,
+  depotName?: string,
+  emptyDepots: string[] = [],
+  extra: { uptoDate?: string; mode?: "preview" | "download" } = {},
+) {
+  const doc = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" })
+  const { body, rowTypes, subtitle, fileBase } = buildPendingSaudaRows(report, { depotName, emptyDepots, uptoDate: extra.uptoDate })
 
   // Head: company title + report subtitle + column headers (repeats per page)
-  const subtitle = `CP Pending Sauda Report upto ${uptoStr}` + (depotName ? ` (Depo : ${depotName})` : "")
   const head = [
-    [{ content: "SHRI SHYAM OIL EXTRACTIONS PVT LTD", colSpan: 17, styles: { fontSize: 13, halign: "center", valign: "middle" } }],
+    [{ content: COMPANY_TITLE, colSpan: 17, styles: { fontSize: 13, halign: "center", valign: "middle" } }],
     [{ content: subtitle, colSpan: 17, styles: { fontSize: 9.5, halign: "center", valign: "middle" } }],
     HEADERS.map((h) => ({ content: h })),
   ]
@@ -214,7 +266,7 @@ export function generatePendingSaudaPdf(report: PendingSaudaReport, depotName?: 
 
   autoTable(doc, {
     head: head as any,
-    body,
+    body: body as any,
     startY: 6,
     margin: { top: 6, left: 6, right: 6, bottom: 6 },
     theme: "grid",
@@ -239,14 +291,11 @@ export function generatePendingSaudaPdf(report: PendingSaudaReport, depotName?: 
         return
       }
       if (d.section === "body") {
-        if (rowTypes[d.row.index] === "data") {
-          d.cell.styles.fillColor = DATA_FILL[ci] || WHITE
-          d.cell.styles.halign = ci === 3 || ci === 4 || ci === 15 || ci === 16 ? "left" : "center"
-        } else if (rowTypes[d.row.index] === "depot") {
-          d.cell.styles.fillColor = DEPOT_FILL
-          d.cell.styles.fontStyle = "bold"
-        } else {
-          d.cell.styles.fillColor = YELLOW
+        const type = rowTypes[d.row.index]
+        d.cell.styles.fillColor = bodyFillOf(type, ci) || WHITE
+        if (type === "data") {
+          d.cell.styles.halign = LEFT_COLS.includes(ci) ? "left" : "center"
+        } else if (type !== "blank") {
           d.cell.styles.fontStyle = "bold"
         }
       }
@@ -266,7 +315,11 @@ export function generatePendingSaudaPdf(report: PendingSaudaReport, depotName?: 
     doc.text(`Page ${i} of ${pageCount}`, pageWidth / 2, pageHeight - 2, { align: "center" })
   }
 
-  // Open in a new tab for preview; the browser's PDF viewer handles download/print.
   doc.setProperties({ title: subtitle })
-  window.open(doc.output("bloburl") as unknown as string, "_blank")
+  if (extra.mode === "download") {
+    doc.save(`${fileBase}.pdf`)
+  } else {
+    // Open in a new tab for preview; the browser's PDF viewer handles download/print.
+    window.open(doc.output("bloburl") as unknown as string, "_blank")
+  }
 }
