@@ -68,8 +68,11 @@ type PendingCommitment = {
   remaining_qty: number
   delivery_qty?: number
   po_pending_qty?: number
-  status?: "Pending" | "Completed" | "Preclosed"
+  po_preclose_qty?: number
+  status?: "Pending" | "Completed" | "Preclosed" | "Approval Pending"
   preclose_qty?: number
+  pending_excess_request_id?: number | null
+  pending_excess_mt?: number | null
   preclose_remarks?: string | null
   preclosed_at?: string | null
 }
@@ -79,13 +82,50 @@ const isSelectable = (row: PendingCommitment) => !row.status || row.status === "
 
 const StatusBadge = ({ status }: { status?: string }) => {
   const s = status || "Pending"
-  const cls = s === "Preclosed"
+  const cls = s === "Preclosed" || s === "Rejected"
     ? "border-red-200 bg-red-50 text-red-700"
-    : s === "Completed"
+    : s === "Completed" || s === "Approved"
       ? "border-emerald-200 bg-emerald-50 text-emerald-700"
-      : "border-blue-200 bg-blue-50 text-blue-700"
+      : s === "Approval Pending"
+        ? "border-amber-200 bg-amber-50 text-amber-700"
+        : "border-blue-200 bg-blue-50 text-blue-700"
   return <Badge variant="outline" className={`text-xs ${cls}`}>{s}</Badge>
 }
+
+// Request to process more than the commitment pending (reviewed by an approver)
+type ExcessRequest = {
+  id: number
+  commitment_id: number
+  commitment_no: string
+  party_name: string
+  oil_type: string
+  status: "Pending" | "Approved" | "Rejected"
+  rows: { sku: string; sku_quantity: number; sku_rate?: number; _mt?: number }[]
+  commitment_qty: number
+  processed_mt_at_request: number
+  preclose_mt_at_request: number
+  pending_mt_at_request: number
+  requested_mt: number
+  excess_mt: number
+  reason: string
+  requested_by: string | null
+  requested_at: string
+  reviewed_by: string | null
+  reviewed_at: string | null
+  review_remarks: string | null
+  pending_mt_at_review: number | null
+  order_nos: string[] | null
+}
+
+const fmtMt = (v: any) => (v === null || v === undefined || v === "" ? "—" : Number(v).toFixed(4))
+const fmtDateTime = (v?: string | null) => (v ? new Date(v).toLocaleString("en-IN", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" }) : "—")
+
+// Shown on a commitment whose excess-quantity request is waiting for approval
+const ApprovalPendingTag = ({ mt }: { mt?: number | null }) => (
+  <Badge variant="outline" className="ml-2 border-amber-200 bg-amber-50 font-sans text-[10px] text-amber-700" title={mt != null ? `Excess request of ${Number(mt).toFixed(4)} MT waiting for approval` : undefined}>
+    Approval Pending
+  </Badge>
+)
 
 type SkuRow = {
   id: string
@@ -110,9 +150,17 @@ const PAGE_COLUMNS = [
   { id: "processed_qty", label: "PO Raised (MT)" },
   { id: "delivery_qty",  label: "Delivery Qty (MT)" },
   { id: "po_pending_qty", label: "PO Pending Qty (MT)" },
+  { id: "po_preclose_qty", label: "Pre-close PO Qty (MT)" },
   { id: "remaining_qty", label: "Commitment Pending (MT)" },
+  { id: "preclose_qty", label: "Pre-close Commitment Qty (MT)" },
 ] as const
 type ColId = typeof PAGE_COLUMNS[number]["id"]
+// New columns are shown even for users whose saved column preferences predate them
+const ALWAYS_SHOWN_COLS: ColId[] = ["po_preclose_qty", "preclose_qty"]
+// History tab: the pending columns are replaced by the pre-close columns
+const HISTORY_HIDDEN_COLS: ColId[] = ["po_pending_qty", "remaining_qty"]
+// Excess over the commitment pending allowed (with approval), as % of the commitment qty
+const MAX_EXCESS_PCT = 5
 
 // ═══════════════════════════════════════════════════════════════
 // MAIN PAGE
@@ -126,7 +174,17 @@ export default function CommitmentPunchPage() {
   const [pendingList, setPendingList] = useState<PendingCommitment[]>([])
   const [isLoadingPending, setIsLoadingPending] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set())
-  const [activeTab, setActiveTab] = useState<"pending" | "history">("pending")
+  const [activeTab, setActiveTab] = useState<"pending" | "history" | "approvals">("pending")
+
+  // ── Excess-quantity approvals ───────────────────────────────
+  const [excessRequests, setExcessRequests] = useState<ExcessRequest[]>([])
+  const [isLoadingExcess, setIsLoadingExcess] = useState(false)
+  const [canApproveExcess, setCanApproveExcess] = useState(false)
+  const [excessStatusFilter, setExcessStatusFilter] = useState<"all" | "Pending" | "Approved" | "Rejected">("Pending")
+  const [excessReason, setExcessReason] = useState("")
+  const [reviewTarget, setReviewTarget] = useState<{ req: ExcessRequest; action: "approve" | "reject" } | null>(null)
+  const [reviewRemarks, setReviewRemarks] = useState("")
+  const [isReviewing, setIsReviewing] = useState(false)
   const [historyList, setHistoryList] = useState<PendingCommitment[]>([])
   const [isLoadingHistory, setIsLoadingHistory] = useState(false)
 
@@ -217,10 +275,61 @@ export default function CommitmentPunchPage() {
     }
   }, [toast])
 
+  // All requests are loaded once; the status filter is applied on screen
+  const loadExcessRequests = useCallback(async () => {
+    setIsLoadingExcess(true)
+    try {
+      const res = await commitmentPunchApi.getExcessRequests()
+      if (res.success) {
+        setExcessRequests(res.data?.requests || [])
+        setCanApproveExcess(!!res.data?.can_approve)
+      }
+    } catch {
+      // The approvals list is secondary — keep the page usable if it fails
+    } finally {
+      setIsLoadingExcess(false)
+    }
+  }, [])
+
   useEffect(() => { loadPending() }, [loadPending])
   useEffect(() => { if (activeTab === "history") loadHistory() }, [activeTab, loadHistory])
+  useEffect(() => { loadExcessRequests() }, [loadExcessRequests])
+  useEffect(() => { if (activeTab === "approvals") loadExcessRequests() }, [activeTab, loadExcessRequests])
 
-  const refreshAll = () => { loadPending(); if (activeTab === "history") loadHistory() }
+  const refreshAll = () => { loadPending(); loadExcessRequests(); if (activeTab === "history") loadHistory() }
+
+  const pendingExcessCount = excessRequests.filter(r => r.status === "Pending").length
+  const filteredExcessRequests = excessStatusFilter === "all"
+    ? excessRequests
+    : excessRequests.filter(r => r.status === excessStatusFilter)
+
+  const submitReview = async () => {
+    if (!reviewTarget) return
+    const { req, action } = reviewTarget
+    if (action === "reject" && !reviewRemarks.trim()) {
+      toast({ title: "Remarks required", description: "Enter the reason for rejection.", variant: "destructive" })
+      return
+    }
+    setIsReviewing(true)
+    try {
+      const res = action === "approve"
+        ? await commitmentPunchApi.approveExcessRequest(req.id, { remarks: reviewRemarks.trim() })
+        : await commitmentPunchApi.rejectExcessRequest(req.id, { remarks: reviewRemarks.trim() })
+      if (res.success) {
+        toast({ title: action === "approve" ? "✅ Approved" : "Request rejected", description: res.message })
+        setReviewTarget(null)
+        setReviewRemarks("")
+      } else {
+        toast({ title: "Error", description: res.message || "Could not update the request.", variant: "destructive" })
+      }
+    } catch (err: any) {
+      toast({ title: "Error", description: err.message || "Could not update the request.", variant: "destructive" })
+    } finally {
+      setIsReviewing(false)
+      loadExcessRequests()
+      loadPending()
+    }
+  }
 
   // ── Fetch commitment details for popup ─────────────────────────────────────
   const openDetails = async (row: PendingCommitment, e: React.MouseEvent) => {
@@ -540,6 +649,7 @@ export default function CommitmentPunchPage() {
     setIsFuturePeriodDatePickerOpen(false)
     setProcessOrderCategory("Sales")
     setSkuRows([{ id: "1", sku: "", qty: "", rate: "", mt: 0 }])
+    setExcessReason("")
   }
 
   // ── Submit Process ──────────────────────────────────────────
@@ -555,13 +665,21 @@ export default function CommitmentPunchPage() {
     const selectedCm = pendingList.find(p => selectedIds.has(p.id))
     const remainingMt = selectedCm ? (selectedCm.remaining_qty ?? selectedCm.quantity) : 0
 
-    if (totalReqMt > remainingMt + 0.0001) {
-      toast({
-        title: "Validation Error",
-        description: `Total weight (${totalReqMt.toFixed(4)} MT) exceeds remaining balance (${remainingMt.toFixed(4)} MT).`,
-        variant: "destructive"
-      });
-      return
+    // More than the pending balance → send for approval instead of processing
+    const isExcess = totalReqMt > remainingMt + 0.0001
+    if (isExcess) {
+      if (selectedIds.size !== 1) {
+        toast({ title: "Validation Error", description: "Select only one commitment to send an excess-quantity request for approval.", variant: "destructive" })
+        return
+      }
+      if (isProcessExcessOverCap) {
+        toast({ title: "Validation Error", description: `Excess of ${processExcessMt.toFixed(4)} MT is more than the allowed ${MAX_EXCESS_PCT}% of the commitment qty (${processMaxExcessMt.toFixed(4)} MT).`, variant: "destructive" })
+        return
+      }
+      if (!excessReason.trim()) {
+        toast({ title: "Reason required", description: "Enter the reason for processing more than the commitment pending.", variant: "destructive" })
+        return
+      }
     }
 
     setIsProcessing(true)
@@ -581,35 +699,55 @@ export default function CommitmentPunchPage() {
         } catch { /* ignore upload error */ }
       }
 
+      const buildPayload = (skuRow: SkuRow) => ({
+        po_no: processPoNo,
+        po_date: processPoDate,
+        sku: skuRow.sku,
+        sku_quantity: parseFloat(skuRow.qty),
+        sku_rate: parseFloat(skuRow.rate),
+        order_type: orderType || null,
+        transport_type: transportType || null,
+        broker_name: orderType === "broker" ? brokerName : null,
+        salesperson_name: orderType === "salesperson" ? salespersonName : null,
+        order_type_delivery_purpose: processDeliveryPurpose,
+        depo_name: processDepoName,
+        advance_payment: processAdvancePayment,
+        advance_payment_taken: processAdvancePaymentTaken,
+        payment_terms: processPaymentTerms,
+        is_order_through: processOrderTypeThrough || null,
+        order_type_regular_preapproval: processOrderType || null,
+        start_date: processStartDate || null,
+        end_date: processEndDate || null,
+        actual_delivery_date: processActualDeliveryDate || null,
+        future_period_date: processFuturePeriodDate || null,
+        upload_copy: uploadedCopyUrl,
+        remarks: processRemarks || null,
+        order_category: processOrderCategory,
+        user_id: user?.id || null, // Track acting user's login id (stamps order_punch_user)
+      })
+
+      if (isExcess) {
+        const res = await commitmentPunchApi.createExcessRequest(ids[0], {
+          rows: skuRows.map(buildPayload),
+          reason: excessReason.trim(),
+        })
+        if (res.success) {
+          toast({ title: "Sent for approval", description: res.message || "The request has been sent for approval. The order will be created once it is approved." })
+          setIsProcessOpen(false)
+          setSelectedIds(new Set())
+          resetProcess()
+          loadPending()
+          loadExcessRequests()
+        } else {
+          toast({ title: "Error", description: res.message || "Could not send the request.", variant: "destructive" })
+        }
+        return
+      }
+
       for (const id of ids) {
         // For each selected commitment, submit each SKU row as a separate detail record
         for (const skuRow of skuRows) {
-          const payload = {
-            po_no: processPoNo,
-            po_date: processPoDate,
-            sku: skuRow.sku,
-            sku_quantity: parseFloat(skuRow.qty),
-            sku_rate: parseFloat(skuRow.rate),
-            order_type: orderType || null,
-            transport_type: transportType || null,
-            broker_name: orderType === "broker" ? brokerName : null,
-            salesperson_name: orderType === "salesperson" ? salespersonName : null,
-            order_type_delivery_purpose: processDeliveryPurpose,
-            depo_name: processDepoName,
-            advance_payment: processAdvancePayment,
-            advance_payment_taken: processAdvancePaymentTaken,
-            payment_terms: processPaymentTerms,
-            is_order_through: processOrderTypeThrough || null,
-            order_type_regular_preapproval: processOrderType || null,
-            start_date: processStartDate || null,
-            end_date: processEndDate || null,
-            actual_delivery_date: processActualDeliveryDate || null,
-            future_period_date: processFuturePeriodDate || null,
-            upload_copy: uploadedCopyUrl,
-            remarks: processRemarks || null,
-            order_category: processOrderCategory,
-            user_id: user?.id || null, // Track acting user's login id (stamps order_punch_user)
-          }
+          const payload = buildPayload(skuRow)
           const res = await commitmentPunchApi.processCommitment(id, payload)
           if (res.success) {
             successCount++
@@ -668,6 +806,15 @@ export default function CommitmentPunchPage() {
   const tabList = isHistory ? historyList : pendingList
   const isTabLoading = isHistory ? isLoadingHistory : isLoadingPending
 
+  // Process dialog: is the requested total above the pending of the (first) selected commitment?
+  const processTotalMt = skuRows.reduce((sum, r) => sum + (r.mt || 0), 0)
+  const processSelectedCm = pendingList.find(p => selectedIds.has(p.id))
+  const processRemainingMt = processSelectedCm ? Number(processSelectedCm.remaining_qty ?? processSelectedCm.quantity) : 0
+  const isProcessExcess = !!processSelectedCm && processTotalMt > processRemainingMt + 0.0001
+  const processExcessMt = Math.max(processTotalMt - Math.max(processRemainingMt, 0), 0)
+  const processMaxExcessMt = processSelectedCm ? Number(processSelectedCm.quantity || 0) * MAX_EXCESS_PCT / 100 : 0
+  const isProcessExcessOverCap = isProcessExcess && processExcessMt > processMaxExcessMt + 0.0001
+
   const sortedPendingList = useMemo(() => {
     if (!pendingSortField || !tabList || tabList.length === 0) return tabList
     return [...tabList].sort((a: any, b: any) => {
@@ -684,13 +831,17 @@ export default function CommitmentPunchPage() {
   const orderedVisibleCols = useMemo(() =>
     columnOrder
       .map(id => PAGE_COLUMNS.find(c => c.id === id))
-      .filter((c): c is typeof PAGE_COLUMNS[number] => !!c && visibleColumns.includes(c.id as ColId)),
-    [columnOrder, visibleColumns]
+      .filter((c): c is typeof PAGE_COLUMNS[number] => !!c && (visibleColumns.includes(c.id as ColId) || ALWAYS_SHOWN_COLS.includes(c.id as ColId)))
+      .filter(c => !(isHistory && HISTORY_HIDDEN_COLS.includes(c.id as ColId))),
+    [columnOrder, visibleColumns, isHistory]
   )
+  // Put the dragged columns in their new order; every other column keeps its place
   const handleColumnReorder = useCallback((newVisibleOrder: string[]) => {
-    const hiddenCols = columnOrder.filter(id => !visibleColumns.includes(id as ColId))
-    setColumnOrder([...newVisibleOrder, ...hiddenCols])
-  }, [columnOrder, visibleColumns, setColumnOrder])
+    const moved = new Set(newVisibleOrder)
+    let k = 0
+    const merged = columnOrder.map(id => (moved.has(id) ? newVisibleOrder[k++] : id))
+    setColumnOrder([...merged, ...newVisibleOrder.slice(k)])
+  }, [columnOrder, setColumnOrder])
 
   // Sort-field mapping: column id → pending sort key
   const COL_SORT_FIELD: Partial<Record<ColId, string>> = {
@@ -701,12 +852,17 @@ export default function CommitmentPunchPage() {
     rate:            "rate",
     quantity:        "qty",
   }
-  const RIGHT_ALIGN_COLS: ColId[] = ["rate", "quantity", "processed_qty", "delivery_qty", "po_pending_qty", "remaining_qty"]
+  const RIGHT_ALIGN_COLS: ColId[] = ["rate", "quantity", "processed_qty", "delivery_qty", "po_pending_qty", "po_preclose_qty", "remaining_qty", "preclose_qty"]
 
   const renderCell = (row: PendingCommitment, colId: ColId) => {
     switch (colId) {
       case "commitment_no":
-        return <TableCell key={colId} className="font-mono font-semibold text-blue-700">{row.commitment_no}</TableCell>
+        return (
+          <TableCell key={colId} className="font-mono font-semibold text-blue-700">
+            {row.commitment_no}
+            {row.status === "Approval Pending" && <ApprovalPendingTag mt={row.pending_excess_mt} />}
+          </TableCell>
+        )
       case "commitment_date":
         return <TableCell key={colId}>{row.commitment_date ? new Date(row.commitment_date).toLocaleDateString("en-IN") : "—"}</TableCell>
       case "party_name":
@@ -733,8 +889,12 @@ export default function CommitmentPunchPage() {
         return <TableCell key={colId} className="text-right font-mono text-purple-600 font-semibold">{Number(row.delivery_qty || 0).toFixed(4)}</TableCell>
       case "po_pending_qty":
         return <TableCell key={colId} className="text-right font-mono text-amber-600 font-semibold">{Number(row.po_pending_qty || 0).toFixed(4)}</TableCell>
+      case "po_preclose_qty":
+        return <TableCell key={colId} className="text-right font-mono text-red-600 font-semibold">{Number(row.po_preclose_qty || 0).toFixed(4)}</TableCell>
       case "remaining_qty":
         return <TableCell key={colId} className="text-right font-mono text-emerald-600 font-bold">{Number(row.remaining_qty ?? row.quantity).toFixed(4)}</TableCell>
+      case "preclose_qty":
+        return <TableCell key={colId} className="text-right font-mono text-red-600 font-semibold" title={row.preclose_remarks || undefined}>{Number(row.preclose_qty || 0).toFixed(4)}</TableCell>
       default:
         return null
     }
@@ -773,24 +933,45 @@ export default function CommitmentPunchPage() {
           <div className="min-w-0">
             <CardTitle>Commitment Name</CardTitle>
             <CardDescription>
-              {isHistory
+              {activeTab === "approvals"
+                ? `Requests to process more than the commitment pending (${filteredExcessRequests.length} record${filteredExcessRequests.length !== 1 ? "s" : ""})`
+                : isHistory
                 ? `Showing fully closed commitments (${tabList.length} record${tabList.length !== 1 ? "s" : ""})`
                 : `Showing pending commitments (${tabList.length} record${tabList.length !== 1 ? "s" : ""})`}
             </CardDescription>
             <div className="mt-3 inline-flex rounded-lg border bg-slate-50 p-1">
-              {(["pending", "history"] as const).map(t => (
+              {(["pending", "history", "approvals"] as const).map(t => (
                 <button
                   key={t}
                   type="button"
                   onClick={() => setActiveTab(t)}
-                  className={`rounded-md px-4 py-1.5 text-sm font-semibold transition-colors ${activeTab === t ? "bg-white text-blue-700 shadow-sm" : "text-slate-500 hover:text-slate-800"}`}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-4 py-1.5 text-sm font-semibold transition-colors ${activeTab === t ? "bg-white text-blue-700 shadow-sm" : "text-slate-500 hover:text-slate-800"}`}
                 >
-                  {t === "pending" ? "Pending" : "History"}
+                  {t === "pending" ? "Pending" : t === "history" ? "History" : "Excess Approvals"}
+                  {t === "approvals" && pendingExcessCount > 0 && (
+                    <span className="rounded-full bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold leading-none text-white">{pendingExcessCount}</span>
+                  )}
                 </button>
               ))}
             </div>
           </div>
-          {!isHistory && selectedIds.size > 0 && (
+          {activeTab === "approvals" && (
+            <div className="flex items-center gap-2">
+              <Select value={excessStatusFilter} onValueChange={v => setExcessStatusFilter(v as typeof excessStatusFilter)}>
+                <SelectTrigger className="h-9 w-[150px]"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="Pending">Pending</SelectItem>
+                  <SelectItem value="Approved">Approved</SelectItem>
+                  <SelectItem value="Rejected">Rejected</SelectItem>
+                  <SelectItem value="all">All</SelectItem>
+                </SelectContent>
+              </Select>
+              <Button variant="outline" size="sm" className="h-9 gap-2" onClick={loadExcessRequests} disabled={isLoadingExcess}>
+                <RefreshCw className={`h-4 w-4 ${isLoadingExcess ? "animate-spin" : ""}`} /> Refresh
+              </Button>
+            </div>
+          )}
+          {activeTab === "pending" && selectedIds.size > 0 && (
             <div className="grid grid-cols-2 gap-2 sm:flex sm:items-center">
               <Button
                 variant="outline"
@@ -810,6 +991,94 @@ export default function CommitmentPunchPage() {
             </div>
           )}
         </CardHeader>
+        {activeTab === "approvals" ? (
+        <CardContent className="p-0">
+          {!canApproveExcess && pendingExcessCount > 0 && (
+            <p className="border-b bg-amber-50 px-4 py-2 text-xs text-amber-800">
+              Pending requests are waiting for an approver. You can track them here; only users with approval permission can approve or reject.
+            </p>
+          )}
+          <div className="overflow-x-auto rounded-b-xl">
+            <Table>
+              <TableHeader className="bg-slate-50">
+                <TableRow>
+                  <TableHead className="whitespace-nowrap">Requested On</TableHead>
+                  <TableHead className="whitespace-nowrap">Commitment No.</TableHead>
+                  <TableHead className="whitespace-nowrap">Customer Name</TableHead>
+                  <TableHead className="whitespace-nowrap text-right">Commitment Qty (MT)</TableHead>
+                  <TableHead className="whitespace-nowrap text-right">Pending at Request (MT)</TableHead>
+                  <TableHead className="whitespace-nowrap text-right">Requested (MT)</TableHead>
+                  <TableHead className="whitespace-nowrap text-right">Excess (MT)</TableHead>
+                  <TableHead className="whitespace-nowrap">SKU Details</TableHead>
+                  <TableHead className="whitespace-nowrap">Requested By</TableHead>
+                  <TableHead className="min-w-[180px]">Reason</TableHead>
+                  <TableHead className="whitespace-nowrap text-center">Status</TableHead>
+                  <TableHead className="whitespace-nowrap">Reviewed By</TableHead>
+                  <TableHead className="min-w-[160px]">Review Remarks</TableHead>
+                  <TableHead className="whitespace-nowrap">Order No.</TableHead>
+                  {canApproveExcess && <TableHead className="whitespace-nowrap text-center">Action</TableHead>}
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {isLoadingExcess && excessRequests.length === 0 ? (
+                  [...Array(3)].map((_, i) => (
+                    <TableRow key={i} className="opacity-40">
+                      {[...Array(canApproveExcess ? 15 : 14)].map((__, j) => (
+                        <TableCell key={j}><div className="h-4 w-full bg-slate-200 animate-pulse rounded" /></TableCell>
+                      ))}
+                    </TableRow>
+                  ))
+                ) : filteredExcessRequests.length === 0 ? (
+                  <TableRow>
+                    <TableCell colSpan={canApproveExcess ? 15 : 14} className="text-center py-16 text-muted-foreground">
+                      <div className="flex flex-col items-center gap-2">
+                        <CheckCircle2 className="h-10 w-10 text-slate-300" />
+                        <p className="font-medium">No {excessStatusFilter === "all" ? "" : excessStatusFilter.toLowerCase() + " "}excess requests</p>
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                ) : (
+                  filteredExcessRequests.map(req => (
+                    <TableRow key={req.id} className={req.status === "Pending" ? "bg-amber-50/40" : ""}>
+                      <TableCell className="whitespace-nowrap text-xs text-slate-600">{fmtDateTime(req.requested_at)}</TableCell>
+                      <TableCell className="whitespace-nowrap font-mono text-sm font-semibold text-blue-700">{req.commitment_no}</TableCell>
+                      <TableCell className="min-w-[160px] text-sm">{req.party_name || "—"}<div className="text-xs text-slate-400">{req.oil_type}</div></TableCell>
+                      <TableCell className="text-right font-mono text-sm">{fmtMt(req.commitment_qty)}</TableCell>
+                      <TableCell className="text-right font-mono text-sm text-emerald-700">{fmtMt(req.pending_mt_at_request)}</TableCell>
+                      <TableCell className="text-right font-mono text-sm font-semibold">{fmtMt(req.requested_mt)}</TableCell>
+                      <TableCell className="text-right font-mono text-sm font-bold text-amber-700">+{fmtMt(req.excess_mt)}</TableCell>
+                      <TableCell className="min-w-[180px] text-xs">
+                        {(req.rows || []).map((r, i) => (
+                          <div key={i} className="whitespace-nowrap">{r.sku} × {r.sku_quantity}{r._mt !== undefined ? <span className="text-slate-400"> ({Number(r._mt).toFixed(4)} MT)</span> : null}</div>
+                        ))}
+                      </TableCell>
+                      <TableCell className="whitespace-nowrap text-sm">{req.requested_by || "—"}</TableCell>
+                      <TableCell className="text-sm text-slate-700">{req.reason || "—"}</TableCell>
+                      <TableCell className="text-center"><StatusBadge status={req.status} /></TableCell>
+                      <TableCell className="whitespace-nowrap text-sm">
+                        {req.reviewed_by || "—"}
+                        {req.reviewed_at && <div className="text-xs text-slate-400">{fmtDateTime(req.reviewed_at)}</div>}
+                      </TableCell>
+                      <TableCell className="text-sm text-slate-700">{req.review_remarks || "—"}</TableCell>
+                      <TableCell className="whitespace-nowrap font-mono text-xs">{req.order_nos?.length ? req.order_nos.join(", ") : "—"}</TableCell>
+                      {canApproveExcess && (
+                        <TableCell className="whitespace-nowrap text-center">
+                          {req.status === "Pending" ? (
+                            <div className="flex justify-center gap-2">
+                              <Button size="sm" className="h-8 bg-emerald-600 hover:bg-emerald-700" onClick={() => { setReviewRemarks(""); setReviewTarget({ req, action: "approve" }) }}>Approve</Button>
+                              <Button size="sm" variant="outline" className="h-8 border-red-200 text-red-700 hover:bg-red-50" onClick={() => { setReviewRemarks(""); setReviewTarget({ req, action: "reject" }) }}>Reject</Button>
+                            </div>
+                          ) : <span className="text-xs text-slate-400">—</span>}
+                        </TableCell>
+                      )}
+                    </TableRow>
+                  ))
+                )}
+              </TableBody>
+            </Table>
+          </div>
+        </CardContent>
+        ) : (
         <CardContent className="p-0">
           <div className="hidden overflow-x-auto rounded-b-xl md:block">
             <Table>
@@ -838,21 +1107,20 @@ export default function CommitmentPunchPage() {
                       )
                     })}
                   </ColumnDragProvider>
-                  <TableHead className="whitespace-nowrap text-center">Status</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {isTabLoading ? (
                   [...Array(4)].map((_, i) => (
                     <TableRow key={i} className="opacity-40">
-                      {[...Array(orderedVisibleCols.length + 2)].map((__, j) => (
+                      {[...Array(orderedVisibleCols.length + 1)].map((__, j) => (
                         <TableCell key={j}><div className="h-4 w-full bg-slate-200 animate-pulse rounded" /></TableCell>
                       ))}
                     </TableRow>
                   ))
                 ) : tabList.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={orderedVisibleCols.length + 2} className="text-center py-16 text-muted-foreground">
+                    <TableCell colSpan={orderedVisibleCols.length + 1} className="text-center py-16 text-muted-foreground">
                       <div className="flex flex-col items-center gap-2">
                         <CheckCircle2 className="h-10 w-10 text-slate-300" />
                         <p className="font-medium">{isHistory ? "No closed commitments yet" : "No pending commitments"}</p>
@@ -877,9 +1145,6 @@ export default function CommitmentPunchPage() {
                         />
                       </TableCell>
                       {orderedVisibleCols.map(col => renderCell(row, col.id))}
-                      <TableCell className="text-center" title={row.preclose_remarks || undefined}>
-                        <StatusBadge status={row.status} />
-                      </TableCell>
                     </TableRow>
                     )
                   })
@@ -921,7 +1186,7 @@ export default function CommitmentPunchPage() {
                       <p className="mt-1 text-xs text-slate-500">
                         {row.commitment_date ? new Date(row.commitment_date).toLocaleDateString("en-IN") : "—"}
                       </p>
-                      <div className="mt-1"><StatusBadge status={row.status} /></div>
+                      {row.status === "Approval Pending" && <div className="mt-1"><ApprovalPendingTag mt={row.pending_excess_mt} /></div>}
                     </div>
                     <div onClick={e => e.stopPropagation()}>
                       <Checkbox
@@ -967,21 +1232,87 @@ export default function CommitmentPunchPage() {
                       <p className="text-[10px] font-bold uppercase text-slate-400">Delivery Qty</p>
                       <p className="mt-1 font-mono font-semibold text-purple-600">{Number(row.delivery_qty || 0).toFixed(4)}</p>
                     </div>
+                    {!isHistory && (
                     <div className="rounded-md bg-slate-50 p-2">
                       <p className="text-[10px] font-bold uppercase text-slate-400">PO Pending</p>
                       <p className="mt-1 font-mono font-semibold text-amber-600">{Number(row.po_pending_qty || 0).toFixed(4)}</p>
                     </div>
+                    )}
+                    <div className="rounded-md bg-slate-50 p-2">
+                      <p className="text-[10px] font-bold uppercase text-slate-400">Pre-close PO</p>
+                      <p className="mt-1 font-mono font-semibold text-red-600">{Number(row.po_preclose_qty || 0).toFixed(4)}</p>
+                    </div>
+                    <div className="rounded-md bg-slate-50 p-2">
+                      <p className="text-[10px] font-bold uppercase text-slate-400">Pre-close Commitment</p>
+                      <p className="mt-1 font-mono font-semibold text-red-600">{Number(row.preclose_qty || 0).toFixed(4)}</p>
+                    </div>
                   </div>
+                  {!isHistory && (
                   <div className="mt-3 rounded-md bg-emerald-50 p-2">
                     <p className="text-[10px] font-bold uppercase text-emerald-700">Commitment Pending (MT)</p>
                     <p className="mt-1 font-mono text-base font-bold text-emerald-700">{Number(row.remaining_qty ?? row.quantity).toFixed(4)}</p>
                   </div>
+                  )}
                 </div>
               ))
             )}
           </div>
         </CardContent>
+        )}
       </Card>
+
+      {/* ═══════════════════════════════════════════════════════
+          APPROVE / REJECT EXCESS REQUEST DIALOG
+      ═══════════════════════════════════════════════════════ */}
+      <Dialog open={!!reviewTarget} onOpenChange={open => { if (!open && !isReviewing) setReviewTarget(null) }}>
+        <DialogContent className="w-[calc(100vw-1rem)] sm:max-w-[560px] max-h-[90vh] overflow-y-auto p-4 sm:p-6">
+          <DialogHeader>
+            <DialogTitle>{reviewTarget?.action === "approve" ? "Approve Excess Quantity" : "Reject Excess Quantity"}</DialogTitle>
+            <DialogDescription>
+              {reviewTarget?.action === "approve"
+                ? "On approval the order(s) below are created and move to the next stage like a normal commitment process."
+                : "The request will be closed and no order will be created."}
+            </DialogDescription>
+          </DialogHeader>
+          {reviewTarget && (
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 gap-3 rounded-lg border bg-slate-50 p-3 text-sm sm:grid-cols-3">
+                <div><p className="text-xs text-slate-500">Commitment No.</p><p className="font-mono font-semibold text-blue-700">{reviewTarget.req.commitment_no}</p></div>
+                <div className="col-span-1 sm:col-span-2"><p className="text-xs text-slate-500">Customer</p><p className="font-semibold">{reviewTarget.req.party_name}</p></div>
+                <div><p className="text-xs text-slate-500">Pending at Request</p><p className="font-mono font-semibold text-emerald-700">{fmtMt(reviewTarget.req.pending_mt_at_request)} MT</p></div>
+                <div><p className="text-xs text-slate-500">Requested</p><p className="font-mono font-semibold">{fmtMt(reviewTarget.req.requested_mt)} MT</p></div>
+                <div><p className="text-xs text-slate-500">Excess</p><p className="font-mono font-bold text-amber-700">+{fmtMt(reviewTarget.req.excess_mt)} MT</p></div>
+                <div className="col-span-2 sm:col-span-3"><p className="text-xs text-slate-500">SKU</p>
+                  {(reviewTarget.req.rows || []).map((r, i) => <p key={i} className="text-xs">{r.sku} × {r.sku_quantity}{r.sku_rate ? ` @ ${r.sku_rate}` : ""}</p>)}
+                </div>
+                <div className="col-span-2 sm:col-span-3"><p className="text-xs text-slate-500">Requested by {reviewTarget.req.requested_by || "—"} · {fmtDateTime(reviewTarget.req.requested_at)}</p><p className="text-sm">{reviewTarget.req.reason}</p></div>
+              </div>
+              <div>
+                <Label className="text-xs text-slate-500">Remarks {reviewTarget.action === "reject" && <span className="text-red-500">*</span>}</Label>
+                <Textarea
+                  value={reviewRemarks}
+                  onChange={e => setReviewRemarks(e.target.value)}
+                  placeholder={reviewTarget.action === "reject" ? "Reason for rejection (required)" : "Approval remarks (optional)"}
+                  className="mt-1"
+                  rows={3}
+                />
+              </div>
+            </div>
+          )}
+          <DialogFooter className="gap-2">
+            <Button variant="outline" onClick={() => setReviewTarget(null)} disabled={isReviewing}>Cancel</Button>
+            {reviewTarget?.action === "approve" ? (
+              <Button className="bg-emerald-600 hover:bg-emerald-700" onClick={submitReview} disabled={isReviewing}>
+                {isReviewing ? "Approving…" : "Approve & Create Order"}
+              </Button>
+            ) : (
+              <Button className="bg-red-600 hover:bg-red-700" onClick={submitReview} disabled={isReviewing || !reviewRemarks.trim()}>
+                {isReviewing ? "Rejecting…" : "Reject"}
+              </Button>
+            )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* ═══════════════════════════════════════════════════════
           PRECLOSE COMMITMENT DIALOG
@@ -1233,6 +1564,39 @@ export default function CommitmentPunchPage() {
                 </div>
               )
             })}
+
+            {/* ── Over the pending balance → admin approval ── */}
+            {isProcessExcess && (
+              <div className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm">
+                <p className="font-semibold text-amber-800">
+                  Requested qty is {processExcessMt.toFixed(4)} MT more than the commitment pending.
+                </p>
+                <p className="mt-1 text-amber-800">
+                  This will be sent to admin for approval. The order will be created and move to the next stage only after it is approved. You can track it in the "Excess Approvals" tab.
+                </p>
+                <p className="mt-1 text-xs text-amber-700">
+                  Allowed excess: up to {MAX_EXCESS_PCT}% of the commitment qty ({processMaxExcessMt.toFixed(4)} MT).
+                </p>
+                {selectedIds.size > 1 ? (
+                  <p className="mt-2 font-semibold text-red-700">Select only one commitment to send an excess-quantity request.</p>
+                ) : isProcessExcessOverCap ? (
+                  <p className="mt-2 font-semibold text-red-700">
+                    Excess of {processExcessMt.toFixed(4)} MT is more than the allowed {MAX_EXCESS_PCT}% ({processMaxExcessMt.toFixed(4)} MT). Reduce the SKU quantity.
+                  </p>
+                ) : (
+                  <div className="mt-3">
+                    <Label className="text-xs text-amber-900">Reason for extra quantity <span className="text-red-500">*</span></Label>
+                    <Textarea
+                      value={excessReason}
+                      onChange={e => setExcessReason(e.target.value)}
+                      placeholder="Why is more than the commitment pending required? (required)"
+                      className="mt-1 bg-white"
+                      rows={2}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* ── Order Submission Details ── */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 border-b pb-4">
@@ -1702,11 +2066,11 @@ export default function CommitmentPunchPage() {
             <Button variant="outline" onClick={() => setIsProcessOpen(false)} disabled={isProcessing} className="w-full sm:w-auto">Cancel</Button>
             <Button
               onClick={handleProcessSubmit}
-              disabled={isProcessing}
-              className="w-full gap-2 bg-emerald-600 hover:bg-emerald-700 min-w-[130px] sm:w-auto"
+              disabled={isProcessing || (isProcessExcess && (selectedIds.size !== 1 || isProcessExcessOverCap || !excessReason.trim()))}
+              className={`w-full gap-2 min-w-[130px] sm:w-auto ${isProcessExcess ? "bg-amber-600 hover:bg-amber-700" : "bg-emerald-600 hover:bg-emerald-700"}`}
             >
               <ChevronRight className="h-4 w-4" />
-              {isProcessing ? "Processing..." : "Confirm Process"}
+              {isProcessing ? (isProcessExcess ? "Sending..." : "Processing...") : (isProcessExcess ? "Send for Approval" : "Confirm Process")}
             </Button>
           </DialogFooter>
         </DialogContent>
