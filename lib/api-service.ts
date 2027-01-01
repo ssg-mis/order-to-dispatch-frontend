@@ -1841,6 +1841,33 @@ export const commitmentPunchApi = {
       body: JSON.stringify(data),
     }),
 
+  // Excess-quantity approval (processing more than the commitment pending)
+  createExcessRequest: async (id: number, data: { rows: any[]; reason: string }): Promise<ApiResponse> =>
+    request(`/commitment-punch/${id}/excess-request`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+
+  getExcessRequests: async (params?: { status?: string; commitment_id?: number }): Promise<ApiResponse> => {
+    const qs = new URLSearchParams();
+    if (params?.status) qs.append('status', params.status);
+    if (params?.commitment_id) qs.append('commitment_id', String(params.commitment_id));
+    const q = qs.toString();
+    return request(`/commitment-punch/excess-requests${q ? `?${q}` : ''}`);
+  },
+
+  approveExcessRequest: async (requestId: number, data: { remarks?: string }): Promise<ApiResponse> =>
+    request(`/commitment-punch/excess-requests/${requestId}/approve`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
+
+  rejectExcessRequest: async (requestId: number, data: { remarks: string }): Promise<ApiResponse> =>
+    request(`/commitment-punch/excess-requests/${requestId}/reject`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
+
   getDetails: async (id: number): Promise<ApiResponse> =>
     request(`/commitment-punch/${id}/details`),
 };

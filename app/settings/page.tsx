@@ -1227,6 +1227,18 @@ export default function SettingsPage() {
                     Can toggle columns
                   </Label>
                 </div>
+                <div className="flex items-center gap-2">
+                  <Checkbox
+                    id="feature-can_approve_commitment_excess"
+                    checked={!!formData.features.can_approve_commitment_excess}
+                    onCheckedChange={(checked) =>
+                      setFormData(prev => ({ ...prev, features: { ...prev.features, can_approve_commitment_excess: !!checked } }))
+                    }
+                  />
+                  <Label htmlFor="feature-can_approve_commitment_excess" className="text-sm cursor-pointer font-normal">
+                    Can approve commitment excess qty
+                  </Label>
+                </div>
               </div>
             </div>
           </div>
