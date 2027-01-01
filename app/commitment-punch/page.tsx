@@ -120,6 +120,13 @@ type ExcessRequest = {
 const fmtMt = (v: any) => (v === null || v === undefined || v === "" ? "—" : Number(v).toFixed(4))
 const fmtDateTime = (v?: string | null) => (v ? new Date(v).toLocaleString("en-IN", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" }) : "—")
 
+// Shown on a commitment whose excess-quantity request is waiting for approval
+const ApprovalPendingTag = ({ mt }: { mt?: number | null }) => (
+  <Badge variant="outline" className="ml-2 border-amber-200 bg-amber-50 font-sans text-[10px] text-amber-700" title={mt != null ? `Excess request of ${Number(mt).toFixed(4)} MT waiting for approval` : undefined}>
+    Approval Pending
+  </Badge>
+)
+
 type SkuRow = {
   id: string
   sku: string
@@ -143,13 +150,17 @@ const PAGE_COLUMNS = [
   { id: "processed_qty", label: "PO Raised (MT)" },
   { id: "delivery_qty",  label: "Delivery Qty (MT)" },
   { id: "po_pending_qty", label: "PO Pending Qty (MT)" },
-  { id: "po_preclose_qty", label: "PO Preclose Qty (MT)" },
+  { id: "po_preclose_qty", label: "Pre-close PO Qty (MT)" },
   { id: "remaining_qty", label: "Commitment Pending (MT)" },
-  { id: "preclose_qty", label: "Commitment Preclose Qty (MT)" },
+  { id: "preclose_qty", label: "Pre-close Commitment Qty (MT)" },
 ] as const
 type ColId = typeof PAGE_COLUMNS[number]["id"]
 // New columns are shown even for users whose saved column preferences predate them
 const ALWAYS_SHOWN_COLS: ColId[] = ["po_preclose_qty", "preclose_qty"]
+// History tab: the pending columns are replaced by the pre-close columns
+const HISTORY_HIDDEN_COLS: ColId[] = ["po_pending_qty", "remaining_qty"]
+// Excess over the commitment pending allowed (with approval), as % of the commitment qty
+const MAX_EXCESS_PCT = 5
 
 // ═══════════════════════════════════════════════════════════════
 // MAIN PAGE
@@ -661,6 +672,10 @@ export default function CommitmentPunchPage() {
         toast({ title: "Validation Error", description: "Select only one commitment to send an excess-quantity request for approval.", variant: "destructive" })
         return
       }
+      if (isProcessExcessOverCap) {
+        toast({ title: "Validation Error", description: `Excess of ${processExcessMt.toFixed(4)} MT is more than the allowed ${MAX_EXCESS_PCT}% of the commitment qty (${processMaxExcessMt.toFixed(4)} MT).`, variant: "destructive" })
+        return
+      }
       if (!excessReason.trim()) {
         toast({ title: "Reason required", description: "Enter the reason for processing more than the commitment pending.", variant: "destructive" })
         return
@@ -797,6 +812,8 @@ export default function CommitmentPunchPage() {
   const processRemainingMt = processSelectedCm ? Number(processSelectedCm.remaining_qty ?? processSelectedCm.quantity) : 0
   const isProcessExcess = !!processSelectedCm && processTotalMt > processRemainingMt + 0.0001
   const processExcessMt = Math.max(processTotalMt - Math.max(processRemainingMt, 0), 0)
+  const processMaxExcessMt = processSelectedCm ? Number(processSelectedCm.quantity || 0) * MAX_EXCESS_PCT / 100 : 0
+  const isProcessExcessOverCap = isProcessExcess && processExcessMt > processMaxExcessMt + 0.0001
 
   const sortedPendingList = useMemo(() => {
     if (!pendingSortField || !tabList || tabList.length === 0) return tabList
@@ -814,13 +831,17 @@ export default function CommitmentPunchPage() {
   const orderedVisibleCols = useMemo(() =>
     columnOrder
       .map(id => PAGE_COLUMNS.find(c => c.id === id))
-      .filter((c): c is typeof PAGE_COLUMNS[number] => !!c && (visibleColumns.includes(c.id as ColId) || ALWAYS_SHOWN_COLS.includes(c.id as ColId))),
-    [columnOrder, visibleColumns]
+      .filter((c): c is typeof PAGE_COLUMNS[number] => !!c && (visibleColumns.includes(c.id as ColId) || ALWAYS_SHOWN_COLS.includes(c.id as ColId)))
+      .filter(c => !(isHistory && HISTORY_HIDDEN_COLS.includes(c.id as ColId))),
+    [columnOrder, visibleColumns, isHistory]
   )
+  // Put the dragged columns in their new order; every other column keeps its place
   const handleColumnReorder = useCallback((newVisibleOrder: string[]) => {
-    const hiddenCols = columnOrder.filter(id => !visibleColumns.includes(id as ColId) && !ALWAYS_SHOWN_COLS.includes(id as ColId))
-    setColumnOrder([...newVisibleOrder, ...hiddenCols])
-  }, [columnOrder, visibleColumns, setColumnOrder])
+    const moved = new Set(newVisibleOrder)
+    let k = 0
+    const merged = columnOrder.map(id => (moved.has(id) ? newVisibleOrder[k++] : id))
+    setColumnOrder([...merged, ...newVisibleOrder.slice(k)])
+  }, [columnOrder, setColumnOrder])
 
   // Sort-field mapping: column id → pending sort key
   const COL_SORT_FIELD: Partial<Record<ColId, string>> = {
@@ -836,7 +857,12 @@ export default function CommitmentPunchPage() {
   const renderCell = (row: PendingCommitment, colId: ColId) => {
     switch (colId) {
       case "commitment_no":
-        return <TableCell key={colId} className="font-mono font-semibold text-blue-700">{row.commitment_no}</TableCell>
+        return (
+          <TableCell key={colId} className="font-mono font-semibold text-blue-700">
+            {row.commitment_no}
+            {row.status === "Approval Pending" && <ApprovalPendingTag mt={row.pending_excess_mt} />}
+          </TableCell>
+        )
       case "commitment_date":
         return <TableCell key={colId}>{row.commitment_date ? new Date(row.commitment_date).toLocaleDateString("en-IN") : "—"}</TableCell>
       case "party_name":
@@ -1081,21 +1107,20 @@ export default function CommitmentPunchPage() {
                       )
                     })}
                   </ColumnDragProvider>
-                  <TableHead className="whitespace-nowrap text-center">Status</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {isTabLoading ? (
                   [...Array(4)].map((_, i) => (
                     <TableRow key={i} className="opacity-40">
-                      {[...Array(orderedVisibleCols.length + 2)].map((__, j) => (
+                      {[...Array(orderedVisibleCols.length + 1)].map((__, j) => (
                         <TableCell key={j}><div className="h-4 w-full bg-slate-200 animate-pulse rounded" /></TableCell>
                       ))}
                     </TableRow>
                   ))
                 ) : tabList.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={orderedVisibleCols.length + 2} className="text-center py-16 text-muted-foreground">
+                    <TableCell colSpan={orderedVisibleCols.length + 1} className="text-center py-16 text-muted-foreground">
                       <div className="flex flex-col items-center gap-2">
                         <CheckCircle2 className="h-10 w-10 text-slate-300" />
                         <p className="font-medium">{isHistory ? "No closed commitments yet" : "No pending commitments"}</p>
@@ -1120,9 +1145,6 @@ export default function CommitmentPunchPage() {
                         />
                       </TableCell>
                       {orderedVisibleCols.map(col => renderCell(row, col.id))}
-                      <TableCell className="text-center" title={row.preclose_remarks || undefined}>
-                        <StatusBadge status={row.status} />
-                      </TableCell>
                     </TableRow>
                     )
                   })
@@ -1164,7 +1186,7 @@ export default function CommitmentPunchPage() {
                       <p className="mt-1 text-xs text-slate-500">
                         {row.commitment_date ? new Date(row.commitment_date).toLocaleDateString("en-IN") : "—"}
                       </p>
-                      <div className="mt-1"><StatusBadge status={row.status} /></div>
+                      {row.status === "Approval Pending" && <div className="mt-1"><ApprovalPendingTag mt={row.pending_excess_mt} /></div>}
                     </div>
                     <div onClick={e => e.stopPropagation()}>
                       <Checkbox
@@ -1210,23 +1232,27 @@ export default function CommitmentPunchPage() {
                       <p className="text-[10px] font-bold uppercase text-slate-400">Delivery Qty</p>
                       <p className="mt-1 font-mono font-semibold text-purple-600">{Number(row.delivery_qty || 0).toFixed(4)}</p>
                     </div>
+                    {!isHistory && (
                     <div className="rounded-md bg-slate-50 p-2">
                       <p className="text-[10px] font-bold uppercase text-slate-400">PO Pending</p>
                       <p className="mt-1 font-mono font-semibold text-amber-600">{Number(row.po_pending_qty || 0).toFixed(4)}</p>
                     </div>
+                    )}
                     <div className="rounded-md bg-slate-50 p-2">
-                      <p className="text-[10px] font-bold uppercase text-slate-400">PO Preclose</p>
+                      <p className="text-[10px] font-bold uppercase text-slate-400">Pre-close PO</p>
                       <p className="mt-1 font-mono font-semibold text-red-600">{Number(row.po_preclose_qty || 0).toFixed(4)}</p>
                     </div>
                     <div className="rounded-md bg-slate-50 p-2">
-                      <p className="text-[10px] font-bold uppercase text-slate-400">Commitment Preclose</p>
+                      <p className="text-[10px] font-bold uppercase text-slate-400">Pre-close Commitment</p>
                       <p className="mt-1 font-mono font-semibold text-red-600">{Number(row.preclose_qty || 0).toFixed(4)}</p>
                     </div>
                   </div>
+                  {!isHistory && (
                   <div className="mt-3 rounded-md bg-emerald-50 p-2">
                     <p className="text-[10px] font-bold uppercase text-emerald-700">Commitment Pending (MT)</p>
                     <p className="mt-1 font-mono text-base font-bold text-emerald-700">{Number(row.remaining_qty ?? row.quantity).toFixed(4)}</p>
                   </div>
+                  )}
                 </div>
               ))
             )}
@@ -1548,8 +1574,15 @@ export default function CommitmentPunchPage() {
                 <p className="mt-1 text-amber-800">
                   This will be sent to admin for approval. The order will be created and move to the next stage only after it is approved. You can track it in the "Excess Approvals" tab.
                 </p>
+                <p className="mt-1 text-xs text-amber-700">
+                  Allowed excess: up to {MAX_EXCESS_PCT}% of the commitment qty ({processMaxExcessMt.toFixed(4)} MT).
+                </p>
                 {selectedIds.size > 1 ? (
                   <p className="mt-2 font-semibold text-red-700">Select only one commitment to send an excess-quantity request.</p>
+                ) : isProcessExcessOverCap ? (
+                  <p className="mt-2 font-semibold text-red-700">
+                    Excess of {processExcessMt.toFixed(4)} MT is more than the allowed {MAX_EXCESS_PCT}% ({processMaxExcessMt.toFixed(4)} MT). Reduce the SKU quantity.
+                  </p>
                 ) : (
                   <div className="mt-3">
                     <Label className="text-xs text-amber-900">Reason for extra quantity <span className="text-red-500">*</span></Label>
@@ -2033,7 +2066,7 @@ export default function CommitmentPunchPage() {
             <Button variant="outline" onClick={() => setIsProcessOpen(false)} disabled={isProcessing} className="w-full sm:w-auto">Cancel</Button>
             <Button
               onClick={handleProcessSubmit}
-              disabled={isProcessing || (isProcessExcess && (selectedIds.size !== 1 || !excessReason.trim()))}
+              disabled={isProcessing || (isProcessExcess && (selectedIds.size !== 1 || isProcessExcessOverCap || !excessReason.trim()))}
               className={`w-full gap-2 min-w-[130px] sm:w-auto ${isProcessExcess ? "bg-amber-600 hover:bg-amber-700" : "bg-emerald-600 hover:bg-emerald-700"}`}
             >
               <ChevronRight className="h-4 w-4" />
